@@ -1,0 +1,20 @@
+# Streaming Expert Bot - Python Dependencies
+
+# Core dependencies
+anthropic>=0.39.0          # Claude API client
+python-dotenv>=1.0.0       # Environment variable management
+
+# Twitter API (for Phase 2)
+tweepy>=4.14.0             # Twitter API v2 wrapper (optional for Phase 1)
+
+# Database
+# sqlite3 is included in Python standard library
+
+# Utilities
+requests>=2.31.0           # HTTP requests (for future use)
+
+# Development dependencies (optional)
+pytest>=7.4.0              # Testing framework
+black>=23.0.0              # Code formatter
+flake8>=6.0.0              # Linting
+mypy>=1.0.0                # Type checking
