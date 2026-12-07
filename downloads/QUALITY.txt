@@ -1,0 +1,1 @@
+p=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/Joshnos123/git_test/2713d70fee2bb96b41b958e96411943357cc13f4/downloads/gx10-first-clip.sh -o "$p" && echo "7060e3f16c147eaa1c803035bb690b59f29ac1f218d7b952187177f0aaf7d388  $p" | sha256sum -c - && bash "$p" --quality
