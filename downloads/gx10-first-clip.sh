@@ -8,7 +8,19 @@ profile=preview
 case "${1:-}" in
     "") ;;
     --quality) profile=quality ;;
-    *) echo "Usage: gx10-first-clip.sh [--quality]" >&2; exit 2 ;;
+    --ski-reference)
+        profile=reference
+        reference=${2:-}
+        if [[ -z "$reference" ]]; then
+            if command -v zenity >/dev/null; then
+                reference="$(zenity --file-selection --title='Choose a still of the fox on skis' --file-filter='Images | *.jpg *.jpeg *.png *.webp *.JPG *.JPEG *.PNG *.WEBP')" || { echo "No image selected."; exit 0; }
+            else
+                read -erp "Path to your skiing fox image: " reference
+            fi
+        fi
+        [[ -f "$reference" && -r "$reference" ]] || { echo "STOPPED: image cannot be read."; exit 1; }
+        ;;
+    *) echo "Usage: gx10-first-clip.sh [--quality | --ski-reference [IMAGE]]" >&2; exit 2 ;;
 esac
 mkdir -p "$root"
 exec 9>"$root/.wan-test.lock"
@@ -90,12 +102,16 @@ PY
 fi
 prefix=wan-test
 expected_frames=25
-if [[ "$profile" == quality ]]; then
+if [[ "$profile" != preview ]]; then
     prefix=wan-quality
     expected_frames=121
     echo "Quality comparison: 1280x704, 121 frames, 24 fps, 50 sampling steps."
 fi
+[[ "$profile" != reference ]] || prefix=wan-reference
 work="$(mktemp -d "$root/$prefix-XXXXXXXX")"
+if [[ "$profile" == reference ]]; then
+    cp -- "$reference" "$work/reference-image"
+fi
 name="$(basename "$work")"
 "${run[@]}" --network none -e HF_HUB_OFFLINE=1 -e "SHOT=$name" -e "PROFILE=$profile" -i --entrypoint /work/wan5b-env/bin/python "$image_id" -u - <<'PY'
 from pathlib import Path
@@ -109,10 +125,34 @@ vae = AutoencoderKLWan.from_pretrained(model, subfolder="vae", torch_dtype=torch
 # Use the default full-frame decoder for both profiles.
 if vae.use_tiling:
     raise RuntimeError("This preview requires full-frame decoding.")
-pipe = WanPipeline.from_pretrained(model, vae=vae, torch_dtype=torch.bfloat16)
+profile = os.environ["PROFILE"]
+width, height, count, steps = (640, 352, 25, 16) if profile == "preview" else (1280, 704, 121, 50)
+options = {}
+prompt = "A small red fox skiing downhill in fresh snow, side view, smooth tracking shot, morning light."
+if profile == "reference":
+    from PIL import Image, ImageOps
+    from diffusers import WanImageToVideoPipeline
+
+    with Image.open(Path(os.environ["SHOT"]) / "reference-image") as source:
+        frame = ImageOps.exif_transpose(source).convert("RGB")
+    # Keep both ski tips and tails in frame; align dimensions to the model's 32-pixel grid.
+    scale = (width * height / (frame.width * frame.height)) ** 0.5
+    width = max(32, round(frame.width * scale / 32) * 32)
+    height = max(32, round(frame.height * scale / 32) * 32)
+    options["image"] = ImageOps.fit(frame, (width, height), method=Image.Resampling.LANCZOS)
+    pipe = WanImageToVideoPipeline.from_pretrained(
+        model, vae=vae, image_encoder=None, image_processor=None, expand_timesteps=True,
+        torch_dtype=torch.bfloat16, local_files_only=True,
+    )
+    prompt = ("One continuous full-body tracking shot. The fox from the first frame glides downhill "
+              "with knees flexed, both boots fixed to parallel skis. The fox leans onto the ski edges "
+              "and carves one wide turn. A small fan of powder trails the tails. The camera tracks "
+              "alongside, keeping the fox and both skis visible throughout.")
+    options["negative_prompt"] = "running gait, galloping on four paws, stepping out of bindings, extra limbs, disappearing skis"
+else:
+    pipe = WanPipeline.from_pretrained(model, vae=vae, torch_dtype=torch.bfloat16)
 pipe.to("cuda")
-width, height, count, steps = (1280, 704, 121, 50) if os.environ["PROFILE"] == "quality" else (640, 352, 25, 16)
-frames = pipe(prompt="A small red fox skiing downhill in fresh snow, side view, smooth tracking shot, morning light.",
+frames = pipe(prompt=prompt, **options,
               width=width, height=height, num_frames=count, num_inference_steps=steps, guidance_scale=5.0,
               generator=torch.Generator("cpu").manual_seed(42), output_type="pil").frames[0]
 if len(frames) != count: raise ValueError("Unexpected frame count")
@@ -121,7 +161,7 @@ for i, frame in enumerate(frames):
 PY
 output="$work/preview.mp4"
 codec=(-c:v libx264 -pix_fmt yuv420p -movflags +faststart)
-if [[ "$profile" == quality ]]; then
+if [[ "$profile" != preview ]]; then
     output="$work/quality.webm"
     codec=(-c:v libvpx-vp9 -pix_fmt yuv420p -crf 15 -b:v 0 -row-mt 1)
 fi
@@ -129,7 +169,7 @@ ffmpeg -v error -framerate 24 -i "$work/%03d.png" -frames:v "$expected_frames" "
 frames="$(ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of csv=p=0 "$output")"
 [[ "$frames" == "$expected_frames" ]] || { echo "STOPPED: preview frame count check failed."; exit 1; }
 echo "PASS: $output"
-if [[ "$profile" == quality ]] && command -v firefox >/dev/null; then
+if [[ "$profile" != preview ]] && command -v firefox >/dev/null; then
     firefox --new-tab "$output" >/dev/null 2>&1 || true
     exit 0
 fi
