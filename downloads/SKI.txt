@@ -1,0 +1,1 @@
+p=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/Joshnos123/git_test/3ffe890ff261ee6e67f40b0317dcdb4df50fd27d/downloads/gx10-first-clip.sh -o "$p" && echo "e8b792536c12d4969477d07eced2b699eb5e293aa16dfdbb08d69f9c11fdf0ad  $p" | sha256sum -c - && bash "$p" --ski-reference
