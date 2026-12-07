@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Standalone local inference check for the home GX10.
+set -Eeuo pipefail
+trap 'echo "STOPPED: see the error immediately above." >&2' ERR
+root="$HOME/Videos/Private-AI-Studio"
+image=nvcr.io/nvidia/pytorch:25.11-py3
+mkdir -p "$root"
+exec 9>"$root/.wan-test.lock"
+flock -n 9 || { echo "STOPPED: another test is running."; exit 1; }
+command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null || { echo "STOPPED: ffmpeg and ffprobe are required."; exit 1; }
+docker_cmd=(docker)
+if ! docker info >/dev/null 2>&1; then docker_cmd=(sudo docker); fi
+image_id="$("${docker_cmd[@]}" image inspect "$image" --format '{{.Id}}')"
+run=("${docker_cmd[@]}" run --rm --gpus all --user "$(id -u):$(id -g)" -e HOME=/work -e HF_HOME=/work/cache -e HF_HUB_DISABLE_TELEMETRY=1 -v "$root:/work" -w /work)
+echo "Wan 2.2 TI2V-5B local render test. Model license: Apache 2.0."
+echo "The model repository is about 34 GB. The first run also installs Python dependencies in the test folder."
+read -rp "Download verified model files and render a silent preview? [y/N] " answer
+[[ "$answer" == [Yy] ]] || { echo "Canceled."; exit 0; }
+"${run[@]}" --entrypoint bash "$image_id" -ec '
+python -m venv --system-site-packages /work/wan5b-env
+/work/wan5b-env/bin/python -m pip install --disable-pip-version-check diffusers==0.35.2 transformers==4.55.4 accelerate==1.10.1 huggingface-hub==0.34.4 sentencepiece==0.2.1 ftfy==6.3.1 protobuf==5.29.5
+'
+"${run[@]}" -i --entrypoint /work/wan5b-env/bin/python "$image_id" -u - <<'PY'
+from hashlib import sha1, sha256
+from pathlib import Path
+from shutil import disk_usage
+from huggingface_hub import HfApi, hf_hub_download
+import json
+
+repo = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+revision = "b8fff7315c768468a5333511427288870b2e9635"
+info = HfApi().model_info(repo, revision=revision, files_metadata=True)
+if info.sha != revision:
+    raise ValueError("Unexpected model revision")
+folders = {"scheduler", "text_encoder", "tokenizer", "transformer", "vae"}
+entries = [f for f in info.siblings if f.rfilename == "model_index.json" or
+           (f.rfilename.split("/")[0] in folders and f.rfilename.endswith((".json", ".model", ".safetensors", ".txt")))]
+if not entries or not any(f.rfilename.endswith(".safetensors") for f in entries):
+    raise ValueError("Incomplete model metadata")
+dest = Path("/work/wan5b-model")
+dest.mkdir(exist_ok=True)
+needed = sum(f.size for f in entries if not (dest / f.rfilename).is_file())
+if disk_usage(dest).free < needed * 1.2 + 2**30:
+    raise OSError("Insufficient space for download and working files")
+print(f"Verifying {len(entries)} model files ({sum(f.size for f in entries)/1e9:.1f} GB)")
+receipt = {}
+for f in entries:
+    if f.rfilename.endswith(".safetensors") and not (f.lfs and f.lfs.sha256):
+        raise ValueError("Missing published weight SHA-256")
+    path = Path(hf_hub_download(repo, f.rfilename, revision=revision, local_dir=dest))
+    if path.stat().st_size != f.size:
+        raise ValueError(f"Size mismatch: {f.rfilename}")
+    digest = sha256()
+    git = sha1(f"blob {f.size}\0".encode()) if not f.lfs else None
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(8 << 20), b""):
+            digest.update(block)
+            if git: git.update(block)
+    if (f.lfs and digest.hexdigest() != f.lfs.sha256) or (git and git.hexdigest() != f.blob_id):
+        raise ValueError(f"Hash mismatch: {f.rfilename}")
+    receipt[f.rfilename] = digest.hexdigest()
+Path("/work/wan5b-receipt.json").write_text(json.dumps({"repo":repo,"revision":revision,"sha256":receipt}, indent=2))
+PY
+work="$(mktemp -d "$root/wan-test-XXXXXXXX")"
+name="$(basename "$work")"
+"${run[@]}" --network none -e HF_HUB_OFFLINE=1 -e "SHOT=$name" -i --entrypoint /work/wan5b-env/bin/python "$image_id" -u - <<'PY'
+from pathlib import Path
+import os
+import torch
+from diffusers import AutoencoderKLWan, WanPipeline
+model = "/work/wan5b-model"
+print("Rendering on", torch.cuda.get_device_name())
+vae = AutoencoderKLWan.from_pretrained(model, subfolder="vae", torch_dtype=torch.float32)
+vae.enable_tiling()
+pipe = WanPipeline.from_pretrained(model, vae=vae, torch_dtype=torch.bfloat16)
+pipe.to("cuda")
+frames = pipe(prompt="A small red fox skiing downhill in fresh snow, side view, smooth tracking shot, morning light.",
+              width=640, height=352, num_frames=25, num_inference_steps=16, guidance_scale=5.0,
+              generator=torch.Generator("cpu").manual_seed(42), output_type="pil").frames[0]
+if len(frames) != 25: raise ValueError("Unexpected frame count")
+for i, frame in enumerate(frames):
+    frame.save(Path(os.environ["SHOT"]) / f"{i:03}.png")
+PY
+ffmpeg -v error -framerate 24 -i "$work/%03d.png" -frames:v 25 -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$work/preview.mp4"
+frames="$(ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of csv=p=0 "$work/preview.mp4")"
+[[ "$frames" == 25 ]] || { echo "STOPPED: preview frame count check failed."; exit 1; }
+echo "PASS: $work/preview.mp4"
+if command -v xdg-open >/dev/null; then xdg-open "$work/preview.mp4" >/dev/null 2>&1 || true; fi
