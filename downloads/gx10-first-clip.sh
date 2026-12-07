@@ -4,6 +4,12 @@ set -Eeuo pipefail
 trap 'echo "STOPPED: see the error immediately above." >&2' ERR
 root="$HOME/Videos/Private-AI-Studio"
 image=nvcr.io/nvidia/pytorch:25.11-py3
+profile=preview
+case "${1:-}" in
+    "") ;;
+    --quality) profile=quality ;;
+    *) echo "Usage: gx10-first-clip.sh [--quality]" >&2; exit 2 ;;
+esac
 mkdir -p "$root"
 exec 9>"$root/.wan-test.lock"
 flock -n 9 || { echo "STOPPED: another test is running."; exit 1; }
@@ -82,9 +88,16 @@ for f in entries:
 Path("/work/wan5b-receipt.json").write_text(json.dumps({"repo":repo,"revision":revision,"sha256":receipt}, indent=2))
 PY
 fi
-work="$(mktemp -d "$root/wan-test-XXXXXXXX")"
+prefix=wan-test
+expected_frames=25
+if [[ "$profile" == quality ]]; then
+    prefix=wan-quality
+    expected_frames=121
+    echo "Quality comparison: 1280x704, 121 frames, 24 fps, 50 sampling steps."
+fi
+work="$(mktemp -d "$root/$prefix-XXXXXXXX")"
 name="$(basename "$work")"
-"${run[@]}" --network none -e HF_HUB_OFFLINE=1 -e "SHOT=$name" -i --entrypoint /work/wan5b-env/bin/python "$image_id" -u - <<'PY'
+"${run[@]}" --network none -e HF_HUB_OFFLINE=1 -e "SHOT=$name" -e "PROFILE=$profile" -i --entrypoint /work/wan5b-env/bin/python "$image_id" -u - <<'PY'
 from pathlib import Path
 import os
 import torch
@@ -93,20 +106,31 @@ model = "/work/wan5b-model"
 print("Rendering on", torch.cuda.get_device_name())
 vae = AutoencoderKLWan.from_pretrained(model, subfolder="vae", torch_dtype=torch.float32)
 # In Diffusers 0.35.2 the tiled path omits first_chunk for the first latent.
-# Use the default full-frame decoder for this 640 x 352 preview.
+# Use the default full-frame decoder for both profiles.
 if vae.use_tiling:
     raise RuntimeError("This preview requires full-frame decoding.")
 pipe = WanPipeline.from_pretrained(model, vae=vae, torch_dtype=torch.bfloat16)
 pipe.to("cuda")
+width, height, count, steps = (1280, 704, 121, 50) if os.environ["PROFILE"] == "quality" else (640, 352, 25, 16)
 frames = pipe(prompt="A small red fox skiing downhill in fresh snow, side view, smooth tracking shot, morning light.",
-              width=640, height=352, num_frames=25, num_inference_steps=16, guidance_scale=5.0,
+              width=width, height=height, num_frames=count, num_inference_steps=steps, guidance_scale=5.0,
               generator=torch.Generator("cpu").manual_seed(42), output_type="pil").frames[0]
-if len(frames) != 25: raise ValueError("Unexpected frame count")
+if len(frames) != count: raise ValueError("Unexpected frame count")
 for i, frame in enumerate(frames):
     frame.save(Path(os.environ["SHOT"]) / f"{i:03}.png")
 PY
-ffmpeg -v error -framerate 24 -i "$work/%03d.png" -frames:v 25 -c:v libx264 -pix_fmt yuv420p -movflags +faststart "$work/preview.mp4"
-frames="$(ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of csv=p=0 "$work/preview.mp4")"
-[[ "$frames" == 25 ]] || { echo "STOPPED: preview frame count check failed."; exit 1; }
-echo "PASS: $work/preview.mp4"
-if command -v xdg-open >/dev/null; then xdg-open "$work/preview.mp4" >/dev/null 2>&1 || true; fi
+output="$work/preview.mp4"
+codec=(-c:v libx264 -pix_fmt yuv420p -movflags +faststart)
+if [[ "$profile" == quality ]]; then
+    output="$work/quality.webm"
+    codec=(-c:v libvpx-vp9 -pix_fmt yuv420p -crf 15 -b:v 0 -row-mt 1)
+fi
+ffmpeg -v error -framerate 24 -i "$work/%03d.png" -frames:v "$expected_frames" "${codec[@]}" "$output"
+frames="$(ffprobe -v error -select_streams v:0 -count_frames -show_entries stream=nb_read_frames -of csv=p=0 "$output")"
+[[ "$frames" == "$expected_frames" ]] || { echo "STOPPED: preview frame count check failed."; exit 1; }
+echo "PASS: $output"
+if [[ "$profile" == quality ]] && command -v firefox >/dev/null; then
+    firefox --new-tab "$output" >/dev/null 2>&1 || true
+    exit 0
+fi
+if command -v xdg-open >/dev/null; then xdg-open "$output" >/dev/null 2>&1 || true; fi
