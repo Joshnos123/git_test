@@ -1,0 +1,1 @@
+p=$(mktemp) && curl -fsSL https://raw.githubusercontent.com/Joshnos123/git_test/690afd9687c8c8d48bfb66afc3b7ed3d03261a48/downloads/gx10-view-clip.py -o "$p" && echo "1d582eba50912950df245c17efed2fb35682837c1c40cb632ccb52f92110f841  $p" | sha256sum -c - && python3 "$p"
