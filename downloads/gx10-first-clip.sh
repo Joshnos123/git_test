@@ -13,6 +13,26 @@ if ! docker info >/dev/null 2>&1; then docker_cmd=(sudo docker); fi
 image_id="$("${docker_cmd[@]}" image inspect "$image" --format '{{.Id}}')"
 run=("${docker_cmd[@]}" run --rm --gpus all --user "$(id -u):$(id -g)" -e HOME=/work -e HF_HOME=/work/cache -e HF_HUB_DISABLE_TELEMETRY=1 -v "$root:/work" -w /work)
 echo "Wan 2.2 TI2V-5B local render test. Model license: Apache 2.0."
+if [[ -s "$root/wan5b-receipt.json" && -f "$root/wan5b-env/pyvenv.cfg" ]]; then
+    echo "Retrying with your existing runtime and model. Checking the saved file hashes locally."
+    python3 - "$root" <<'PYVERIFY'
+from hashlib import file_digest
+from pathlib import Path
+import json
+import sys
+
+root = Path(sys.argv[1])
+receipt = json.loads((root / "wan5b-receipt.json").read_text())
+if (receipt["repo"] != "Wan-AI/Wan2.2-TI2V-5B-Diffusers" or
+        receipt["revision"] != "b8fff7315c768468a5333511427288870b2e9635" or
+        "model_index.json" not in receipt["sha256"]):
+    raise ValueError("The saved model receipt does not match this test.")
+for name, expected in receipt["sha256"].items():
+    with (root / "wan5b-model" / name).open("rb") as f:
+        if file_digest(f, "sha256").hexdigest() != expected:
+            raise ValueError(f"Model verification failed: {name}")
+PYVERIFY
+else
 echo "The model repository is about 34 GB. The first run also installs Python dependencies in the test folder."
 read -rp "Download verified model files and render a silent preview? [y/N] " answer
 [[ "$answer" == [Yy] ]] || { echo "Canceled."; exit 0; }
@@ -61,6 +81,7 @@ for f in entries:
     receipt[f.rfilename] = digest.hexdigest()
 Path("/work/wan5b-receipt.json").write_text(json.dumps({"repo":repo,"revision":revision,"sha256":receipt}, indent=2))
 PY
+fi
 work="$(mktemp -d "$root/wan-test-XXXXXXXX")"
 name="$(basename "$work")"
 "${run[@]}" --network none -e HF_HUB_OFFLINE=1 -e "SHOT=$name" -i --entrypoint /work/wan5b-env/bin/python "$image_id" -u - <<'PY'
@@ -71,7 +92,10 @@ from diffusers import AutoencoderKLWan, WanPipeline
 model = "/work/wan5b-model"
 print("Rendering on", torch.cuda.get_device_name())
 vae = AutoencoderKLWan.from_pretrained(model, subfolder="vae", torch_dtype=torch.float32)
-vae.enable_tiling()
+# In Diffusers 0.35.2 the tiled path omits first_chunk for the first latent.
+# Use the default full-frame decoder for this 640 x 352 preview.
+if vae.use_tiling:
+    raise RuntimeError("This preview requires full-frame decoding.")
 pipe = WanPipeline.from_pretrained(model, vae=vae, torch_dtype=torch.bfloat16)
 pipe.to("cuda")
 frames = pipe(prompt="A small red fox skiing downhill in fresh snow, side view, smooth tracking shot, morning light.",
